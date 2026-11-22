@@ -76,9 +76,11 @@ ros2 launch uned_crazyflie_config experience.launch.py config_file:=<experience>
 |---|---|
 | `demo_individual_teleop_webots.yaml` | 1 virtual Crazyflie in Webots, teleoperated, with the generic RQT + RViz interface. |
 | `demo_individual_teleop_vicon.yaml` | 1 virtual Crazyflie driven from real Vicon positioning data, same interface. |
+| `demo_individual_joy_webots.yaml` | 1 virtual Crazyflie in Webots, velocity-controlled from `/dron01/cmd_vel` (joystick or `teleop_twist_keyboard` with `-r cmd_vel:=/dron01/cmd_vel`). |
 | `demo_individual_waypoints_webots.yaml` | 1 virtual Crazyflie in Webots running the `sequencer` + `waypoints` mission nodes over a configured route. |
+| `demo_multiagent_teleop_webots.yaml` | 5 virtual Crazyflie in Webots (`RoboticPark_N05.wbt`) with a distance-based formation (`gradient`, event-based communication), RQT + RViz. |
 
-More experiences will be added here as they are prepared (Francisco is doing this incrementally himself) — each one is just a new `.yaml` in `resources/`, following the schema documented at the top of `experience.launch.py` (`Operation` / `Robots` / `Interface` / `Data_Logging` / `Missions`), no new launch file needed. The old per-demo `.launch.py` files and the standalone `uned_crazyflie_webots` package have already been removed.
+This is the complete list of launchable experiences in this repo: `experience.launch.py` is the only launch file, and the other `.yaml` files in `resources/` (`demo_individual_waypoints.yaml`, `demo_individual_waypoints_topics.yaml`, `crazyflie_parameters.yaml`, `crazyflie_distances.yaml`, `LightHouseV2_Geometry.yaml`) are parameters referenced by these experiences, not experiences themselves. Lab-wide experiences (formations, herding, Lagrange multipliers, ...) live in [`RoboticPark`](https://github.com/Robotic-Park-Lab/RoboticPark/blob/humble-dev/LAUNCHES.md). More experiences will be added here as they are prepared (Francisco is doing this incrementally himself) — each one is just a new `.yaml` in `resources/`, following the schema documented at the top of `experience.launch.py` (`Operation` / `Robots` / `Interface` / `Data_Logging` / `Missions`), no new launch file needed. The old per-demo `.launch.py` files and the standalone `uned_crazyflie_webots` package have already been removed.
 
 ### Joystick teleoperation 🎮
 
