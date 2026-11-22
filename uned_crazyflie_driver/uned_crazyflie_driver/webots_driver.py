@@ -133,6 +133,11 @@ class PIDController():
 # Virtual Crazyflie Logging Class ##
 #####################################
 class CrazyflieWebotsDriver:
+    LAND_HEIGHT = 0.03  # m sobre la altura inicial para dar el aterrizaje por terminado
+    LAND_SPEED = 0.10   # m/s de velocidad vertical máxima al tocar el suelo
+    LAND_DESCENT_SPEED = 0.3  # m/s de bajada máxima durante el aterrizaje
+    TAKEOFF_SPEED = 0.5       # m/s de subida máxima durante el despegue
+
     def init(self, webots_node, properties):
         self.robot = webots_node.robot
         timestep = int(self.robot.getBasicTimeStep())
@@ -159,7 +164,9 @@ class CrazyflieWebotsDriver:
         # Intialize Crazyflie configuration
         # Motores, sensores y los 12 PID en cascada: compartidos con
         self.__dict__.update(init_webots_devices(self.robot, timestep))
-        self.__dict__.update(init_webots_cascade_controllers())
+        controllers = init_webots_cascade_controllers()
+        self.__dict__.update(controllers)
+        self.pid_names = list(controllers)
         
         self.led_ring.set(1)
 
@@ -257,6 +264,12 @@ class CrazyflieWebotsDriver:
         self.variables['leader_cmd'] = msg
 
     def take_off(self):
+        if self.variables.get('landed', False):
+            # Tras un aterrizaje: PIDs limpios y motores de nuevo bajo control
+            self.reset_controllers()
+            self.variables['landed'] = False
+        self.variables['landing'] = False
+        self.variables['taking_off'] = True
         self.variables['target_pose'].pose.position.z = 1.1
         self.node.get_logger().info('Take Off...x:%.2f; y:%.2f; z:%.2f' % (self.variables['target_pose'].pose.position.x, self.variables['target_pose'].pose.position.y, self.variables['target_pose'].pose.position.z))
         self.variables['_is_flying'] = True
@@ -273,6 +286,8 @@ class CrazyflieWebotsDriver:
 
     def descent(self):
         self.variables['target_pose'].pose.position.z = 0.6
+        self.variables['taking_off'] = False
+        self.variables['landing'] = True
         self.node.get_logger().info('Descent...')
         self.t_desc = Timer(2, self.take_land)
         self.variables['_is_flying'] = False
@@ -280,13 +295,33 @@ class CrazyflieWebotsDriver:
         self.t_desc.start()
 
     def take_land(self):
+        # Antes se ponía init_pose = False, lo que en el siguiente step() volvía a
+        # llamar a take_off() con el dron casi en el suelo y los integradores cargados
+        # (el dron volcaba y la simulación divergía). Ahora step() detecta el suelo
+        # (on_ground) y para los motores.
+        if not self.variables.get('landing', False):
+            return
         self.node.get_logger().info('Take Land.')
-        self.variables['target_pose'].pose.position.z = 0.1
-        self.t_desc = Timer(2, self.stop)
-        self.variables['init_pose'] = False
+        # Objetivo algo por debajo del suelo para asegurar el contacto; on_ground() corta motores
+        self.variables['target_pose'].pose.position.z = self.variables.get('ground_z', 0.0) - 0.02
 
     def stop(self):
         self.variables['target_pose'].pose.position.z = 0.0
+
+    def reset_controllers(self):
+        for name in self.pid_names:
+            pid = getattr(self, name)
+            pid.integral = 0.0
+            pid.derivative = 0.0
+            pid.error = [0.0, 0.0]
+            pid.last_value = 0.0
+
+    def on_ground(self, z_global, vz_global):
+        """Fin del aterrizaje: el dron ha llegado al suelo (a menos de LAND_HEIGHT
+        de la altura inicial y casi sin velocidad vertical)."""
+        return (self.variables.get('landing', False) and
+                z_global - self.variables.get('ground_z', 0.0) < self.LAND_HEIGHT and
+                abs(vz_global) < self.LAND_SPEED)
 
     def add_agent(self, data):
         aux = data.split('_')
@@ -814,6 +849,7 @@ class CrazyflieWebotsDriver:
         self.variables['pose'].orientation.w = q[3]
         
         if not self.variables['init_pose']:
+            self.variables.setdefault('ground_z', z_global)
             self.variables['past_x_global'] = x_global
             self.variables['target_pose'].pose.position.x = x_global
             self.variables['past_y_global'] = y_global
@@ -833,6 +869,15 @@ class CrazyflieWebotsDriver:
         vx_global = (x_global - self.variables['past_x_global']) / dt
         vy_global = (y_global - self.variables['past_y_global']) / dt
         vz_global = (z_global - self.variables['past_z_global']) / dt
+
+        if self.on_ground(z_global, vz_global):
+            self.variables['landing'] = False
+            self.variables['landed'] = True
+            self.variables['target_pose'].pose.position.x = x_global
+            self.variables['target_pose'].pose.position.y = y_global
+            self.variables['target_pose'].pose.position.z = 0.0
+            self.reset_controllers()
+            self.node.get_logger().info('Landed: motors stopped.')
 
         t_base = TransformStamped()
         t_base.header.stamp = Time(seconds=self.robot.getTime()).to_msg()
@@ -884,6 +929,15 @@ class CrazyflieWebotsDriver:
                 self.node.get_logger().debug('Z Controller Event. Th: %.4f; Inc: %.4f; dT: %.4f' %(self.z_controller.th, self.z_controller.inc, dtz))
             else:
                 self.variables['target_twist'].linear.z = self.z_controller.last_value
+
+        if self.variables.get('taking_off', False):
+            # Despegue suave: subir como mucho a TAKEOFF_SPEED hasta acercarse a la altura objetivo
+            self.variables['target_twist'].linear.z = min(self.variables['target_twist'].linear.z, self.TAKEOFF_SPEED)
+            if z_global > self.variables['target_pose'].pose.position.z - 0.05:
+                self.variables['taking_off'] = False
+        if self.variables.get('landing', False):
+            # Descenso suave: no bajar a más de LAND_DESCENT_SPEED (evita el golpe contra el suelo)
+            self.variables['target_twist'].linear.z = max(self.variables['target_twist'].linear.z, -self.LAND_DESCENT_SPEED)
 
         if self.w_controller.eval_threshold(vz_global, self.variables['target_twist'].linear.z) or self.driver_cfg['controller_protocol']:
             self.w_controller.error[0] = (self.variables['target_twist'].linear.z - vz_global)
@@ -1016,6 +1070,10 @@ class CrazyflieWebotsDriver:
         self.node.get_logger().debug('Thrust(C): %.2f CRoll(C): %.2f CPitch(C): %.2f CYaw(C): %.2f' % (cmd_thrust, delta_roll, delta_pitch, delta_yaw))
 
         scaling = 1000  # TO-DO, remove necessity of this scaling (SI units in firmware)
+        if self.variables.get('landed', False):
+            # En el suelo: motores parados y PIDs sin acumular error hasta el próximo take_off
+            motorPower_m1 = motorPower_m2 = motorPower_m3 = motorPower_m4 = 0.0
+            self.reset_controllers()
         self.m1_motor.setVelocity(-motorPower_m1 / scaling)
         self.m2_motor.setVelocity(motorPower_m2 / scaling)
         self.m3_motor.setVelocity(-motorPower_m3 / scaling)
