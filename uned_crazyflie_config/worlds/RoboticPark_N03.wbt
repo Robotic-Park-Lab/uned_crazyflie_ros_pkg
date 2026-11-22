@@ -42,13 +42,17 @@ Crazyflie {
   controller "<extern>"
   extensionSlot [
     LED {
+      translation 0 0 0.001
       children [
         Shape {
           appearance PBRAppearance {
-            baseColor 1 1 1
+            baseColor 0.15 0.15 0.15
+            roughness 0.6
+            metalness 0
           }
-          geometry Sphere {
-            radius 0.02
+          geometry Cylinder {
+            height 0.001
+            radius 0.017
           }
         }
       ]
@@ -68,13 +72,17 @@ Crazyflie {
   controller "<extern>"
   extensionSlot [
     LED {
+      translation 0 0 0.001
       children [
         Shape {
           appearance PBRAppearance {
-            baseColor 1 1 1
+            baseColor 0.15 0.15 0.15
+            roughness 0.6
+            metalness 0
           }
-          geometry Sphere {
-            radius 0.02
+          geometry Cylinder {
+            height 0.001
+            radius 0.017
           }
         }
       ]
@@ -94,13 +102,17 @@ Crazyflie {
   controller "<extern>"
   extensionSlot [
     LED {
+      translation 0 0 0.001
       children [
         Shape {
           appearance PBRAppearance {
-            baseColor 1 1 1
+            baseColor 0.15 0.15 0.15
+            roughness 0.6
+            metalness 0
           }
-          geometry Sphere {
-            radius 0.02
+          geometry Cylinder {
+            height 0.001
+            radius 0.017
           }
         }
       ]
