@@ -102,7 +102,7 @@ En `humble-dev`:
 - [x] **El driver no arrancaba en mundos sin LED**: `webots_driver.py` llama a `led_ring.set()` al iniciar y el PROTO estándar del Crazyflie no trae ese dispositivo, así que `init()` fallaba antes de crear `tfbr` y los publicadores. → `be0f766`: LED `led_ring` (disco de 1 mm bajo la placa, sin `boundingObject`, no colisiona ni añade masa) en los 5 mundos de `uned_crazyflie_config`, sustituyendo a la esfera anterior. Mismo cambio en RoboticPark (39 mundos + `generate_formation_assets.py`), `uned_multi_agent_ros_pkg` (3) y `PhD_MRS_Thesis` (2).
 - [x] **Aterrizaje que volvía a despegar**: `take_land()` ponía `init_pose = False` y el siguiente `step()` llamaba otra vez a `take_off()` con el dron en el suelo y los integradores cargados (volcaba). → `67e7b78`: `on_ground()` para los motores y reinicia los PID; bajada ≤ 0,3 m/s y subida ≤ 0,5 m/s.
 
-En la rama `fix/formaciones-webots` (pendiente de fusionar a `humble-dev`):
+En la rama `fix/formaciones-webots`, fusionada en `humble-dev` el 2026-11-22 (avance rápido hasta `a49b93e`):
 
 - [x] **Regresión de la limpieza `1042929` (2026-08-26)**: movió el estado del driver a `self.variables`/`self.driver_cfg`/`self.publisher` sin migrar el código de formación. `load_formation_params()` fallaba con `parent.N` y abortaba `initialize()`, y las leyes escribían en `self.target_pose`/`self.target_twist`, que `step()` ya no lee. Afectaba a todas las experiencias con formación por distancias, también las del laboratorio. → `9d761e5`. Este commit incluye también los cambios de `webots_driver.py` del punto de estabilidad (derivada sobre la medida y `shape_xy_velocity()`).
 - [x] **Driver físico: `KeyError` en `controller_IPC`/`controller_PID`**: `resolve_driver_config()` había dejado de devolverlos y `crazyflie_agent.py:97` los lee. Los 3 tests de `test_driver_config.py` que fallaban por eso vuelven a pasar. → `9d761e5`.
@@ -117,7 +117,7 @@ Validación en Webots: saltos de 3 m con cambio de altura (antes volcaba; ahora 
 
 Pendiente:
 
-- [ ] Fusionar `fix/formaciones-webots` en `humble-dev` tras revisarla.
+- [x] Fusionar `fix/formaciones-webots` en `humble-dev`. → Hecho el 2026-11-22 (avance rápido, `a49b93e`); 37/37 tests del driver pasan tras la fusión.
 - [ ] Probar en vuelo real los cambios compartidos con el driver físico (`agent.py`: `d_callback` solo actualiza el firmware si `task_onboard`; `driver_config.py`). Solo se han probado con tests.
 - [ ] `data_attitude`, `data_rate`, `data_motor` y `data` se publican con conjuntos de Python (`{...}`): pierden el orden y los valores repetidos.
 - [ ] `IPC_controller()` y `update_*_relay()` de `webots_driver.py` son código muerto que sigue usando atributos antiguos (`self.target_pose`, `self.relay_level`).
