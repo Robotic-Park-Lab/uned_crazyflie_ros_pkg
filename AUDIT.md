@@ -92,3 +92,33 @@ El trabajo del punto 5 se delegó a un sub-agente; antes de darlo por bueno se h
 - **Bug real de estilo en `uned_crazyflie_missions`** (no del punto 5, arrastrado del rediseño del punto 4): los 3 módulos nuevos (`formation.py`, `sequencer.py`, `waypoints.py`) violaban `D213` de `pydocstyle` (el resumen del docstring debe empezar en la segunda línea, no en la misma que las comillas de apertura) — confirmado real con una invocación directa de `ament_pep257.main(['.', 'test'])`, no el artefacto de scope de `colcon test` ya documentado en otras partes de esta auditoría. Corregido moviendo las comillas de apertura a su propia línea en los 3 ficheros.
 
 Con esto, la rama vuelve a estar en 0 fallos de test en los 5 paquetes tocados en esta pasada (`config`, `driver`, `missions`, `gui`, `controllers`), verificado de forma independiente al informe del sub-agente. Sigue en tus manos la revisión final antes de fusionar a `humble-dev` (los pendientes ya señalados arriba no han cambiado).
+
+## 2026-11-22 — LED, aterrizaje, formaciones en Webots y estabilidad
+
+Pasada tras probar en Webots R2025a las experiencias que genera el [configurador web](https://robotic-park-lab.github.io/configurador/). Todo verificado ejecutando la simulación, no solo leyendo código. El detalle técnico está en `uned_crazyflie_driver/README_es.md`, sección «Driver de Webots: estado, formaciones, aterrizaje y estabilidad».
+
+En `humble-dev`:
+
+- [x] **El driver no arrancaba en mundos sin LED**: `webots_driver.py` llama a `led_ring.set()` al iniciar y el PROTO estándar del Crazyflie no trae ese dispositivo, así que `init()` fallaba antes de crear `tfbr` y los publicadores. → `be0f766`: LED `led_ring` (disco de 1 mm bajo la placa, sin `boundingObject`, no colisiona ni añade masa) en los 5 mundos de `uned_crazyflie_config`, sustituyendo a la esfera anterior. Mismo cambio en RoboticPark (39 mundos + `generate_formation_assets.py`), `uned_multi_agent_ros_pkg` (3) y `PhD_MRS_Thesis` (2).
+- [x] **Aterrizaje que volvía a despegar**: `take_land()` ponía `init_pose = False` y el siguiente `step()` llamaba otra vez a `take_off()` con el dron en el suelo y los integradores cargados (volcaba). → `67e7b78`: `on_ground()` para los motores y reinicia los PID; bajada ≤ 0,3 m/s y subida ≤ 0,5 m/s.
+
+En la rama `fix/formaciones-webots` (pendiente de fusionar a `humble-dev`):
+
+- [x] **Regresión de la limpieza `1042929` (2026-08-26)**: movió el estado del driver a `self.variables`/`self.driver_cfg`/`self.publisher` sin migrar el código de formación. `load_formation_params()` fallaba con `parent.N` y abortaba `initialize()`, y las leyes escribían en `self.target_pose`/`self.target_twist`, que `step()` ya no lee. Afectaba a todas las experiencias con formación por distancias, también las del laboratorio. → `9d761e5`. Este commit incluye también los cambios de `webots_driver.py` del punto de estabilidad (derivada sobre la medida y `shape_xy_velocity()`).
+- [x] **Driver físico: `KeyError` en `controller_IPC`/`controller_PID`**: `resolve_driver_config()` había dejado de devolverlos y `crazyflie_agent.py:97` los lee. Los 3 tests de `test_driver_config.py` que fallaban por eso vuelven a pasar. → `9d761e5`.
+- [x] **Bugs latentes en las leyes**: `distance` sin inicializar (vecinos `line`/`cone`/`ellipsoid`), módulo de `mrs_data_gt` con `dx` dos veces, `ML3 _v` restando la posición dos veces, `agent.variables` en `_disconnected()`, `ML2` con cono (no tenía proyector), formato antiguo `origin_R` (`IndexError`). → `9d761e5`.
+- [x] **Ley sin sufijo (`gradient`)**: con la formación activa dejaba congelada la referencia de velocidad. Ahora solo `_v` actúa en velocidad; `_p` y sin sufijo, en posición. → `9d761e5`.
+- [x] **Posible bug del `yaw`** (Fase 1, pendiente a propósito): se mantiene la guiñada fija a `0.0` en `distance_gradient_controller()` (los drones conservan la orientación en formación); ahora es un argumento explícito de `publish_formation_target()`.
+- [x] **Vuelcos con saltos grandes de consigna** (también con el driver anterior): con `basicTimeStep 20` el lazo de velocidad angular tiene poco margen. → `58d145c`: factor del filtro derivativo `Td/(Td+Nd*dt)` (estaba `Td/(Td+Nd+dt)`), derivada sobre la medida en los lazos de rate, anti-windup, referencia xy ≤ 0,5 m/s y ≤ 1 m/s², referencia z ±0,5 m/s.
+- [x] **Tests**: `test_formation_config.py` nuevo y 4 tests nuevos en `test_pid_controller.py`; 37/37 pasan.
+- [x] **Documentación**: README del driver y lista completa de experiencias en el README raíz. → `a49b93e`.
+
+Validación en Webots: saltos de 3 m con cambio de altura (antes volcaba; ahora inclinación máxima 8,7°) y las seis plantillas del configurador (cúpula ML2 desde posiciones perturbadas, Σ|global_error| 5,26 → 0,03; anillo por eventos; flota híbrida; pastoreo; escudo triangulado de 12 drones; un dron), todas con inclinación < 9° y sin errores en los drivers.
+
+Pendiente:
+
+- [ ] Fusionar `fix/formaciones-webots` en `humble-dev` tras revisarla.
+- [ ] Probar en vuelo real los cambios compartidos con el driver físico (`agent.py`: `d_callback` solo actualiza el firmware si `task_onboard`; `driver_config.py`). Solo se han probado con tests.
+- [ ] `data_attitude`, `data_rate`, `data_motor` y `data` se publican con conjuntos de Python (`{...}`): pierden el orden y los valores repetidos.
+- [ ] `IPC_controller()` y `update_*_relay()` de `webots_driver.py` son código muerto que sigue usando atributos antiguos (`self.target_pose`, `self.relay_level`).
+- [ ] No se han vuelto a ejecutar una por una todas las experiencias del laboratorio con formación; solo las plantillas del configurador.
