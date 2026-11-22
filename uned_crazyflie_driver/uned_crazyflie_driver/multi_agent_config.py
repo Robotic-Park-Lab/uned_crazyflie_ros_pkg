@@ -26,116 +26,124 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from std_msgs.msg import String, Bool, Float64, Float64MultiArray, MultiArrayDimension, UInt16MultiArray
-from geometry_msgs.msg import Twist, Pose, Point, PoseStamped, Vector3
-from sensor_msgs.msg import LaserScan
-from nav_msgs.msg import Odometry, Path
+from std_msgs.msg import Bool, Float64
+from geometry_msgs.msg import Point, PoseStamped, Vector3
 from uned_crazyflie_driver.pid_controller import PIDController
 from uned_crazyflie_driver.agent import Agent
 from multi_agent_pkg.lagrange_multipliers import Sphere, Cone, Ellipsoid
 
-from math import atan2, cos, sin, degrees, pi, sqrt
+from math import sqrt
+
+
+def _point(x, y, z):
+    p = Point()
+    p.x, p.y, p.z = float(x), float(y), float(z)
+    return p
+
+
+def parse_relationship(rel, logger=None):
+    """Interpreta una entrada de task.relationship.
+
+    Devuelve (id, kwargs para Agent, geometría o None). Formatos:
+      dronXX_d                      vecino a distancia d
+      line_px_py_pz_ux_uy_uz        recta (punto + dirección)
+      sphere_R-x-y-z / origin_R-x-y-z  esfera de radio R y centro (x, y, z)
+      origin_R                      formato antiguo: centro en (0, 0, 0)
+      cone_a-c-x-y-z                cono de radio a, altura c y base en (x, y, z)
+      ellipsoid_x-y-z_a-b-c         elipsoide de semiejes a, b, c y centro (x, y, z)
+    """
+    aux = rel.strip().split('_')
+    id = aux[0]
+    if 'line' in id:
+        return id, {'point': _point(*aux[1:4]),
+                    'vector': Vector3(x=float(aux[4]), y=float(aux[5]), z=float(aux[6]))}, None
+    if id in ('origin', 'sphere'):
+        v = aux[1].split('-')
+        if len(v) == 1:
+            if logger is not None:
+                logger.warning('Relación "%s": formato antiguo, centro en (0, 0, 0). '
+                               'Usa %s_R-x-y-z.' % (rel, id))
+            v = v + ['0', '0', '0']
+        origin = _point(*v[1:4])
+        R = float(v[0])
+        return id, {'d': R, 'point': origin}, Sphere(R, origin)
+    if id == 'cone':
+        v = aux[1].split('-')
+        origin = _point(*v[2:5])
+        return id, {'d': float(v[0]), 'point': origin}, Cone(float(v[0]), float(v[1]), origin)
+    if id == 'ellipsoid':
+        origin = _point(*aux[1].split('-')[:3])
+        a, b, c = (float(x) for x in aux[2].split('-')[:3])
+        return id, {'a': a, 'b': b, 'c': c, 'point': origin, 'd': 0.0}, \
+            Ellipsoid(a=a, b=b, c=c, origin=origin)
+    return id, {'d': float(aux[1])}, None
+
+
+LAWS = ('gradient', 'ML1', 'ML2', 'ML3')
 
 
 def load_formation_params(parent):
-    parent.k = parent.driver_cfg['task_contr_gain']
-    aux = parent.driver_cfg['task_contr_ul']
-    parent.ul = sqrt(3 * pow(aux, 2))
-    aux = parent.driver_cfg['task_contr_ll']
-    parent.ll = -sqrt(3 * pow(aux, 2))
+    """Prepara la tarea de formación del CrazyflieWebotsDriver.
+
+    Todo el estado va a parent.variables / parent.driver_cfg / parent.publisher,
+    que es lo que leen distance_gradient_controller(), pose_gradient_controller()
+    y step().
+    """
+    cfg = parent.driver_cfg
+    var = parent.variables
+    log = parent.node.get_logger()
+
+    parent.k = cfg['task_contr_gain']
+    parent.ul = sqrt(3 * pow(cfg['task_contr_ul'], 2))
+    parent.ll = -sqrt(3 * pow(cfg['task_contr_ll'], 2))
+    var['controller_type'] = cfg['task_contr_type']
+    var['trigger_ai'] = cfg['task_contr_th_ai']
+    var['trigger_co'] = cfg['task_contr_th_co']
+    var['trigger_last_signal'] = 0.0
 
     parent.node.destroy_subscription(parent.subscriber['goal_pose'])
     parent.publisher['goal_pose'] = parent.node.create_publisher(PoseStamped, parent.id + '/goal_pose', 10)
     parent.publisher['global_error'] = parent.node.create_publisher(Float64, parent.id + '/global_error', 10)
-    parent.node.get_logger().debug('Task %s by %s' % (parent.driver_cfg['task_type'], parent.driver_cfg['task_role']))
+    log.info('Task %s by %s, law %s' % (cfg['task_type'], cfg['task_role'], var['controller_type']))
 
     parent.publisher['event_fx'] = parent.node.create_publisher(Bool, parent.id + '/formation/event_x', 10)
     parent.publisher['event_fy'] = parent.node.create_publisher(Bool, parent.id + '/formation/event_y', 10)
     parent.publisher['event_fz'] = parent.node.create_publisher(Bool, parent.id + '/formation/event_z', 10)
 
-    if parent.driver_cfg['task_contr_type'] == 'pid':
-        parent.formation_x_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, parent.trigger_ai, parent.trigger_co)
-        parent.formation_y_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, parent.trigger_ai, parent.trigger_co)
-        parent.formation_z_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, parent.trigger_ai, parent.trigger_co)
+    if cfg['task_contr_type'] == 'pid':
+        ai, co = cfg['task_contr_th_ai'], cfg['task_contr_th_co']
+        parent.formation_x_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, ai, co)
+        parent.formation_y_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, ai, co)
+        parent.formation_z_controller = PIDController(parent.k, 0.0, 0.0, 0.0, 100, parent.ul, parent.ll, ai, co)
 
     parent.agent_list = list()
-    aux = parent.config['task']['relationship']
-    parent.relationship = aux.split(', ')
-    if parent.driver_cfg['task_type'] == 'distance':
-        if any(t in parent.driver_cfg['task_contr_type'] for t in ('gradient', 'ML1', 'ML2', 'ML3')):
-            parent.node.create_timer(parent.driver_cfg['task_contr_period'], parent.distance_gradient_controller)
+    parent.relationship = [r for r in parent.config['task']['relationship'].split(',') if r.strip()]
+    uses_law = any(t in cfg['task_contr_type'] for t in LAWS)
+    if cfg['task_type'] == 'distance':
         for rel in parent.relationship:
-            parent.N = parent.N + 1.0
-            aux = rel.split('_')
-            id = aux[0]
-
-            if not id.find("line") == -1:
-                p = Point()
-                p.x = float(aux[1])
-                p.y = float(aux[2])
-                p.z = float(aux[3])
-                u = Vector3()
-                u.x = float(aux[4])
-                u.y = float(aux[5])
-                u.z = float(aux[6])
-                robot = Agent(parent, parent.node, id, point=p, vector=u)
-                parent.node.get_logger().debug(
-                    'Agent: %s: Neighbour: %s ::: Px: %s Py: %s Pz: %s' %
-                    (parent.id, id, aux[1], aux[2], aux[3]))
-            else:
-                if aux[0] == 'origin' or aux[0] == 'sphere':
-                    auxa = aux[1]
-                    auxb = auxa.split('-')
-                    origin = Point()
-                    origin.x = float(auxb[1])
-                    origin.y = float(auxb[2])
-                    origin.z = float(auxb[3])
-                    parent.R = float(auxb[0])
-                    parent.geometry = Sphere(parent.R, origin)
-                    robot = Agent(parent, parent.node, aux[0], d=float(auxb[0]), point=origin)
-                elif aux[0] == 'cone':
-                    auxa = aux[1]
-                    auxb = auxa.split('-')
-                    origin = Point()
-                    origin.x = float(auxb[2])
-                    origin.y = float(auxb[3])
-                    origin.z = float(auxb[4])
-                    parent.geometry = Cone(float(auxb[0]), float(auxb[1]), origin)
-                    parent.node.get_logger().info(
-                        'Agent: %s: Cono: a %s \tc: %s' %
-                        (parent.id, auxb[0], auxb[1]))
-                    robot = Agent(parent, parent.node, aux[0], d=float(auxb[0]), point=origin)
-                elif aux[0] == 'ellipsoid':
-                    auxa = aux[1]
-                    auxb = auxa.split('-')
-                    origin = Point()
-                    origin.x = float(auxb[0])
-                    origin.y = float(auxb[1])
-                    origin.z = float(auxb[2])
-                    auxa = aux[2]
-                    auxb = auxa.split('-')
-                    a = float(auxb[0])
-                    b = float(auxb[1])
-                    c = float(auxb[2])
-                    parent.geometry = Ellipsoid(a=a, b=b, c=c, origin=origin)
-                    robot = Agent(parent, parent.node, aux[0], a=a, b=b, c=c, point=origin, d=0.0)
-                else:
-                    robot = Agent(parent, parent.node, aux[0], d=float(aux[1]))
-                parent.node.get_logger().debug(
-                    'Agent: %s: Neighbour: %s \td: %s' %
-                    (parent.id, aux[0], aux[1]))
+            var['N'] = var['N'] + 1.0
+            id, kwargs, geometry = parse_relationship(rel, log)
+            if geometry is not None:
+                parent.geometry = geometry
+            robot = Agent(parent, parent.node, id, **kwargs)
+            log.debug('Agent: %s: Neighbour: %s %s' % (parent.id, id, rel))
             parent.agent_list.append(robot)
-    elif parent.driver_cfg['task_type'] == 'pose':
-        if any(t in parent.driver_cfg['task_contr_type'] for t in ('gradient', 'ML1', 'ML2', 'ML3')):
-            parent.node.create_timer(parent.controller['period'], parent.pose_gradient_controller)
+        needs = [t for t in ('ML1', 'ML2', 'ML3') if t in cfg['task_contr_type']]
+        if needs and not hasattr(parent, 'geometry'):
+            raise ValueError('%s: la ley %s necesita una superficie (sphere/cone) en relationship'
+                             % (parent.id, needs[0]))
+        if 'ML3' in cfg['task_contr_type'] and not isinstance(parent.geometry, Sphere):
+            raise ValueError('%s: ML3 solo admite esfera' % parent.id)
+        if 'ML2' in cfg['task_contr_type'] and not isinstance(parent.geometry, (Sphere, Cone)):
+            raise ValueError('%s: ML2 necesita esfera o cono' % parent.id)
+        if uses_law:
+            parent.node.create_timer(cfg['task_contr_period'], parent.distance_gradient_controller)
+    elif cfg['task_type'] == 'pose':
         for rel in parent.relationship:
-            aux = rel.split('_')
-            robot = Agent(
-                parent, parent.node, aux[0], x=float(
-                    aux[1]), y=float(
-                    aux[2]), z=float(
-                    aux[3]))
-            parent.node.get_logger().debug(
-                'Agent: %s. Neighbour %s :::x: %s \ty: %s \tz: %s' %
-                (parent.id, aux[0], aux[1], aux[2], aux[3]))
+            aux = rel.strip().split('_')
+            robot = Agent(parent, parent.node, aux[0], x=float(aux[1]), y=float(aux[2]), z=float(aux[3]))
+            log.debug('Agent: %s. Neighbour %s :::x: %s \ty: %s \tz: %s' %
+                      (parent.id, aux[0], aux[1], aux[2], aux[3]))
             parent.agent_list.append(robot)
+        if uses_law:
+            parent.node.create_timer(cfg['task_contr_period'], parent.pose_gradient_controller)

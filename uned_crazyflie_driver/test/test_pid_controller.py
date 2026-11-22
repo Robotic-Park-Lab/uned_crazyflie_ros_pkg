@@ -98,3 +98,54 @@ def test_rele_update_switches_sign_outside_range():
     pid.error[0] = -2.0  # below -range while armed -> switches to -cmd
     assert pid.rele_update(dt=0.1) == -5.0
     assert pid.rele is False
+
+
+def test_derivative_on_measurement_has_no_kick_on_reference_step():
+    # Con measurement, un salto de la referencia (error) no produce pico derivativo.
+    kick = PIDController(Kp=0.0, Ki=0.0, Kd=2.5, Td=0.01, Nd=100,
+                         UpperLimit=0.0, LowerLimit=0.0, ai=0.0, co=0.0)
+    meas = PIDController(Kp=0.0, Ki=0.0, Kd=2.5, Td=0.01, Nd=100,
+                         UpperLimit=0.0, LowerLimit=0.0, ai=0.0, co=0.0)
+    kick.update(0.02)
+    meas.update(0.02, measurement=0.0)
+    kick.error[0] = 100.0   # referencia salta de 0 a 100, medida quieta en 0
+    meas.error[0] = 100.0
+    assert abs(kick.update(0.02)) > 1000.0
+    assert meas.update(0.02, measurement=0.0) == 0.0
+    # Pero sí reacciona a la variación de la medida (con signo opuesto)
+    assert meas.update(0.02, measurement=1.0) < 0.0
+
+
+def test_derivative_filter_factor_uses_nd_times_dt():
+    pid = PIDController(Kp=0.0, Ki=0.0, Kd=1.0, Td=0.5, Nd=10.0,
+                        UpperLimit=0.0, LowerLimit=0.0, ai=0.0, co=0.0)
+    pid.error[0] = 1.0
+    d1 = pid.update(0.1)
+    pid.error[0] = 1.0       # sin cambio: solo queda el término filtrado
+    d2 = pid.update(0.1)
+    assert d2 == d1 * 0.5 / (0.5 + 10.0 * 0.1)
+
+
+def test_integrator_does_not_wind_up_while_saturated():
+    pid = PIDController(Kp=1.0, Ki=10.0, Kd=0.0, Td=0.0, Nd=100,
+                        UpperLimit=1.0, LowerLimit=-1.0, ai=0.0, co=0.0)
+    for _ in range(100):
+        pid.error[0] = 5.0
+        assert pid.update(0.1) == 1.0
+    assert pid.integral < 10.0  # sin anti-windup llegaría a ~500
+    # Sale de saturación en pocos pasos (sin anti-windup tardaría ~1000)
+    for _ in range(15):
+        pid.error[0] = -0.5
+        out = pid.update(0.1)
+    assert out < 1.0
+
+
+def test_reset_clears_state():
+    pid = PIDController(Kp=1.0, Ki=1.0, Kd=1.0, Td=0.1, Nd=10,
+                        UpperLimit=0.0, LowerLimit=0.0, ai=0.0, co=0.0)
+    pid.error[0] = 3.0
+    pid.update(0.1, measurement=2.0)
+    pid.update(0.1, measurement=1.0)
+    pid.reset()
+    assert (pid.integral, pid.derivative, pid.error, pid.last_value, pid.last_measurement) == \
+        (0.0, 0.0, [0.0, 0.0], 0.0, None)

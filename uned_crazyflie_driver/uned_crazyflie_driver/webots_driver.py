@@ -55,80 +55,6 @@ from uned_crazyflie_driver.multi_agent_config import load_formation_params
 # sys.path.append('/home/kiko/Code/crazyflie-firmware')
 # import cffirmware
 
-class PIDController():
-    def __init__(self, Kp, Ki, Kd, Td, Nd, UpperLimit, LowerLimit, ai, co):
-        self.Kp = Kp
-        self.Ki = Ki
-        self.Kd = Kd
-        self.Td = Td
-        self.Nd = Nd
-        self.UpperLimit = UpperLimit
-        self.LowerLimit = LowerLimit
-        self.integral = 0
-        self.derivative = 0
-        self.error = [0.0, 0.0]
-        self.trigger_ai = ai
-        self.trigger_co = co
-        self.trigger_last_signal = 0.0
-        self.noise = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        self.past_time = 0.0
-        self.last_value = 0.0
-        self.th = 0.0
-        self.rele = False
-        self.range = 20.0
-        self.cmd = 60.0
-
-    def update(self, dt):
-        P = self.Kp * self.error[0]
-        self.integral = self.integral + self.Ki*self.error[1]*dt
-        self.derivative = (self.Td/(self.Td+self.Nd+dt))*self.derivative+(self.Kd*self.Nd/(self.Td+self.Nd*dt))*(self.error[0]-self.error[1])
-        out = P + self.integral + self.derivative
-        
-        if not self.UpperLimit==0.0:
-            # out_i = out
-            if out>self.UpperLimit:
-                out = self.UpperLimit
-            if out<self.LowerLimit:
-                out = self.LowerLimit
-
-            # self.integral = self.integral - (out-out_i) * sqrt(self.Kp/self.Ki)
-        
-        self.error[1] = self.error[0]
-
-        self.last_value = out
-        
-        return out
-
-    def eval_threshold(self, signal, ref):
-        # Noise (Cn)
-        mean = signal/len(self.noise)
-        for i in range(0,len(self.noise)-2):
-            self.noise[i] = self.noise[i+1]
-            mean += self.noise[i]/len(self.noise)
-        
-        self.noise[len(self.noise)-1] = signal
-
-        trigger_cn = 0.0
-        for i in range(0,len(self.noise)-1):
-            if abs(self.noise[i]-mean) > trigger_cn:
-                trigger_cn = self.noise[i]-mean
-        trigger_cn = 0.0
-        # a
-        a = self.trigger_ai * abs(signal - ref)
-        if a > self.trigger_ai:
-            a = self.trigger_ai
-
-        # Threshold
-        self.th = self.trigger_co + a + trigger_cn
-        self.inc = abs(abs(ref-signal) - self.trigger_last_signal) 
-        # Delta Error
-        if (self.inc >= abs(self.th)):
-            self.trigger_last_signal = abs(ref-signal)
-            return True
-
-        return False
-
-
 #####################################
 # Virtual Crazyflie Logging Class ##
 #####################################
@@ -137,6 +63,8 @@ class CrazyflieWebotsDriver:
     LAND_SPEED = 0.10   # m/s de velocidad vertical máxima al tocar el suelo
     LAND_DESCENT_SPEED = 0.3  # m/s de bajada máxima durante el aterrizaje
     TAKEOFF_SPEED = 0.5       # m/s de subida máxima durante el despegue
+    XY_SPEED_MAX = 0.5        # m/s: módulo máximo de la velocidad horizontal de referencia
+    XY_ACCEL_MAX = 1.0        # m/s²: variación máxima de esa referencia (evita saltos de consigna)
 
     def init(self, webots_node, properties):
         self.robot = webots_node.robot
@@ -310,11 +238,25 @@ class CrazyflieWebotsDriver:
 
     def reset_controllers(self):
         for name in self.pid_names:
-            pid = getattr(self, name)
-            pid.integral = 0.0
-            pid.derivative = 0.0
-            pid.error = [0.0, 0.0]
-            pid.last_value = 0.0
+            getattr(self, name).reset()
+        self.variables['vref_xy'] = [0.0, 0.0]
+
+    def shape_xy_velocity(self, vx, vy, dt):
+        """Referencia de velocidad horizontal suavizada: módulo <= XY_SPEED_MAX y
+        aceleración <= XY_ACCEL_MAX. Un salto grande de consigna (punto de paso lejano,
+        orden de formación) ya no llega de golpe a los lazos de actitud."""
+        mod = sqrt(vx * vx + vy * vy)
+        if mod > self.XY_SPEED_MAX:
+            vx, vy = vx * self.XY_SPEED_MAX / mod, vy * self.XY_SPEED_MAX / mod
+        ref = self.variables.setdefault('vref_xy', [0.0, 0.0])
+        ax, ay = vx - ref[0], vy - ref[1]
+        step = sqrt(ax * ax + ay * ay)
+        max_step = self.XY_ACCEL_MAX * dt
+        if step > max_step:
+            ax, ay = ax * max_step / step, ay * max_step / step
+        ref[0] += ax
+        ref[1] += ay
+        return ref[0], ref[1]
 
     def on_ground(self, z_global, vz_global):
         """Fin del aterrizaje: el dron ha llegado al suelo (a menos de LAND_HEIGHT
@@ -350,7 +292,7 @@ class CrazyflieWebotsDriver:
         self.variables['disconnect'] = True
         self.node.destroy_publisher(self.publisher['pose_publisher'])
         for agent in self.agent_list:
-            agent.variables['disconnect'] = True
+            agent.disconnect = True
             line = agent_removal_marker(self.node.get_clock().now().to_msg())
             agent.publisher_marker_.publish(line)
             agent.parent.node.destroy_publisher(agent.publisher_marker_)
@@ -361,409 +303,297 @@ class CrazyflieWebotsDriver:
     ###############
     #    Tasks    #
     ###############
+    # Estado de la tarea de formación (lo rellena multi_agent_config.load_formation_params):
+    #   variables['formation']        -> activada con la orden formation_run
+    #   variables['controller_type']  -> ley de la tarea (gradient, ML1/ML2/ML3 + _v/_p)
+    #   variables['N']                -> 1 + número de vecinos
+    #   driver_cfg['task_contr_*']    -> ganancia, límites, periodo, protocolo y umbrales
+    #   publisher['goal_pose'], publisher['global_error'], publisher['event_fx']
+    def current_pose(self):
+        """Pose actual del dron (la usa Agent, común con Crazyflie_ROS2)."""
+        return self.variables['pose']
+
+    def is_physical(self):
+        return self.driver_cfg['physical']
+
+    def velocity_mode(self):
+        """True si la ley de formación entrega velocidades (sufijo _v); en otro caso
+        entrega posiciones (_p, o sin sufijo) y actúan los lazos de posición."""
+        return self.variables['formation'] and '_v' in self.variables['controller_type']
+
+    def tangent_projector(self, projection):
+        """Matriz P (simétrica 3x3) que proyecta sobre el plano tangente a la superficie
+        en el punto proyectado, para la ley ML2 (PRF). Devuelve (pxx, pxy, pxz, pyy, pyz, pzz)."""
+        pose = self.variables['pose']
+        g = self.geometry
+        if isinstance(g, Sphere):
+            # P = R/|p-o| (I - p p^T / R^2), igual que la versión original
+            m_gain = g.R / sqrt(pow(pose.position.x - g.origin.x, 2) +
+                                pow(pose.position.y - g.origin.y, 2) +
+                                pow(pose.position.z - g.origin.z, 2))
+            R2 = pow(g.R, 2)
+            ez = pose.position.z - g.origin.z
+            return (m_gain * (1 - pow(projection.x, 2) / R2),
+                    m_gain * (-projection.x * projection.y / R2),
+                    m_gain * (-projection.x * ez / R2),
+                    m_gain * (1 - pow(projection.y, 2) / R2),
+                    m_gain * (-projection.y * ez / R2),
+                    m_gain * (1 - pow(ez, 2) / R2))
+        if isinstance(g, Cone):
+            # Normal = gradiente de la ecuación del cono en el punto proyectado; P = I - n n^T
+            n = np.array([2 * (projection.x - g.origin.x) / pow(g.a, 2),
+                          2 * (projection.y - g.origin.y) / pow(g.a, 2),
+                          -2 * (projection.z - (g.origin.z + g.c)) / pow(g.c, 2)])
+            norm = np.linalg.norm(n)
+            if norm < 1e-9:  # vértice del cono: sin plano tangente definido
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+            n = n / norm
+            return (1 - n[0] * n[0], -n[0] * n[1], -n[0] * n[2],
+                    1 - n[1] * n[1], -n[1] * n[2], 1 - n[2] * n[2])
+        raise ValueError('ML2 necesita una esfera o un cono (geometría: %s)' % type(g).__name__)
+
+    def publish_formation_target(self, dx, dy, dz, roll, pitch, yaw, z_max):
+        """Escribe la acción de la ley en las consignas que lee step() y publica goal_pose."""
+        pose = self.variables['pose']
+        target = self.variables['target_pose']
+        if self.velocity_mode():
+            target.pose.position.x = pose.position.x
+            target.pose.position.y = pose.position.y
+            target.pose.position.z = pose.position.z
+            self.variables['target_twist'].linear.x = dx
+            self.variables['target_twist'].linear.y = dy
+            self.variables['target_twist'].linear.z = dz
+        else:
+            target.pose.position.x = pose.position.x + dx
+            target.pose.position.y = pose.position.y + dy
+            target.pose.position.z = pose.position.z + dz
+        target.pose.position.z = min(max(target.pose.position.z, 0.6), z_max)
+
+        q = tf_transformations.quaternion_from_euler(roll, pitch, yaw)
+        target.pose.orientation.x = q[0]
+        target.pose.orientation.y = q[1]
+        target.pose.orientation.z = q[2]
+        target.pose.orientation.w = q[3]
+        target.header.stamp = self.node.get_clock().now().to_msg()
+        self.publisher['goal_pose'].publish(target)
+
+        self.node.get_logger().debug(
+            'Formation: X: %.2f->%.2f Y: %.2f->%.2f Z: %.2f->%.2f' %
+            (pose.position.x, target.pose.position.x,
+             pose.position.y, target.pose.position.y,
+             pose.position.z, target.pose.position.z))
+
+    def publish_mrs_data(self, key, dx, dy, dz):
+        if key not in self.publisher:  # mars_data deshabilitado en el YAML
+            return
+        mod = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
+        msg = Float64MultiArray()
+        msg.data = [round(dx, 3), round(dy, 3), round(dz, 3), self.variables['N'], mod]
+        msg.layout.data_offset = 0
+        msg.layout.dim.append(MultiArrayDimension())
+        msg.layout.dim[0].label = 'data'
+        msg.layout.dim[0].size = 5
+        msg.layout.dim[0].stride = 1
+        self.publisher[key].publish(msg)
+        msg_mod = Float64()
+        msg_mod.data = mod
+        self.publisher[key + '_mod'].publish(msg_mod)
+
     def distance_gradient_controller(self):
-        if self.formation and not self.variables['disconnect']:
-            msg_error = Float64()
-            msg_error.data = 0.0
-            dx = dy = dz = 0
-            if 'ML2' in self.controller_type:
-                projection = self.geometry.projection(self.pose.position)
-                m_gain = self.geometry.R / sqrt(
-                    pow(self.pose.position.x - self.geometry.origin.x, 2) +
-                    pow(self.pose.position.y - self.geometry.origin.y, 2) +
-                    pow(self.pose.position.z - self.geometry.origin.z, 2))
-                pxx = m_gain * (1 - pow(projection.x, 2) / pow(self.geometry.R, 2))
-                pxy = m_gain * (-projection.x * projection.y / pow(self.geometry.R, 2))
-                pxz = m_gain * (-projection.x * (self.pose.position.z -
-                                self.geometry.origin.z) / pow(self.geometry.R, 2))
-                pyy = m_gain * (1 - pow(projection.y, 2) / pow(self.geometry.R, 2))
-                pyz = m_gain * (-projection.y * (self.pose.position.z -
-                                self.geometry.origin.z) / pow(self.geometry.R, 2))
-                pzz = m_gain * (1 - pow(self.pose.position.z -
-                                self.geometry.origin.z, 2) / pow(self.geometry.R, 2))
-                '''
-                projection = self.geometry.projection(self.pose.position)
-                fpi = self.geometry.value1(projection)
-                # P = I - p_i*p_i^T/self.geometry.value
-                pxx = 1-(pow(projection.x,2)/pow(self.geometry.a,4))/fpi
-                pxy = (-projection.x*projection.y/pow(self.geometry.a,4))/fpi
-                pxz = (projection.x*(projection.z-self.geometry.c)/(pow(self.geometry.a,2)*
-                    pow(self.geometry.c,2)))/fpi
-                pyy = 1-(pow(projection.y,2)/pow(self.geometry.a,4))/fpi
-                pyz = (projection.y*(projection.z-self.geometry.c)/(pow(self.geometry.a,2)*
-                    pow(self.geometry.c,2)))/fpi
-                pzz = 1-(pow(projection.z-self.geometry.c,2)/pow(self.geometry.c,4))/fpi
-                '''
-                '''
-                if agent.id == 'sphere':
-                    # P = I - (pi*pi^T)/R²
-                    # px      1 - pix*pix   -pix*piy     -pix*piz
-                     # py = (    -piy*pix   1 - piy*piy   -piy*piz  )/R²
-                    # pz        -piz*pix    -piz*piy    1 -piz*piz
-                    m_gain = self.geometry.R/sqrt(pow(self.pose.position.x-
-                        self.geometry.origin.x,2)+pow(self.pose.position.y-self.geometry.origin.y,2)+pow(self.pose.position.z-self.geometry.origin.z,2))
-                    pxx = m_gain*(1-pow(projection.x,2)/pow(self.geometry.R,2))
-                    pxy = m_gain*(-projection.x*projection.y/pow(self.geometry.R,2))
-                    pxz = m_gain*(-projection.x*(self.pose.position.z-
-                        self.geometry.origin.z)/pow(self.geometry.R,2))
-                    pyy = m_gain*(1-pow(projection.y,2)/pow(self.geometry.R,2))
-                    pyz = m_gain*(-projection.y*(self.pose.position.z-
-                        self.geometry.origin.z)/pow(self.geometry.R,2))
-                    pzz = m_gain*(1-pow(self.pose.position.z-self.geometry.origin.z,2)/
-                        pow(self.geometry.R,2))
-                if agent.id == 'cone':
-                    fpi = self.geometry.value1(projection)
-                    # P = I - p_i*p_i^T/self.geometry.value
-                    pxx = 1-(pow(projection.x,2)/pow(self.geometry.a,4))/fpi
-                    pxy = (-projection.x*projection.y/pow(self.geometry.a,4))/fpi
-                    pxz = (projection.x*(projection.z-self.geometry.c)/
-                        (pow(self.geometry.a,2)*pow(self.geometry,c,2)))/fpi
-                    pyy = 1-(pow(projection.y,2)/pow(self.geometry.a,4))/fpi
-                    pyz = (projection.y*(projection.z-self.geometry.c)/
-                        (pow(self.geometry.a,2)*pow(self.geometry,c,2)))/fpi
-                    pzz = 1-(pow(projection.z-self.c,2)/pow(self.geometry.c,4))/fpi
-                '''
-            for agent in self.agent_list:
-                if not agent.id.find("line") == -1:
-                    nearest = PoseStamped()
-                    nearest.header.frame_id = "map"
-                    gamma = -np.dot([agent.point.x - self.pose.position.x,
-                                     agent.point.y - self.pose.position.y,
-                                     agent.point.z - self.pose.position.z],
-                                    [agent.vector.x,
-                                     agent.vector.y,
-                                     agent.vector.z]) / agent.mod
-                    nearest.pose.position.x = agent.point.x + gamma * agent.vector.x
-                    nearest.pose.position.y = agent.point.y + gamma * agent.vector.y
-                    nearest.pose.position.z = agent.point.z + gamma * agent.vector.z
-                    agent.gtpose_callback(nearest)
+        if not self.variables['formation'] or self.variables['disconnect']:
+            return
+        ctype = self.variables['controller_type']
+        pose = self.variables['pose']
+        k_task = self.driver_cfg['task_contr_gain']
+        msg_error = Float64()
+        msg_error.data = 0.0
+        dx = dy = dz = 0.0
+        if 'ML2' in ctype:
+            projection = self.geometry.projection(pose.position)
+            pxx, pxy, pxz, pyy, pyz, pzz = self.tangent_projector(projection)
 
-                error_x = self.pose.position.x - agent.pose.position.x
-                error_y = self.pose.position.y - agent.pose.position.y
-                error_z = self.pose.position.z - agent.pose.position.z
-                if agent.id == 'origin' or agent.id == 'sphere':
-                    distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
-                    # Gradiente & ML para proyectar el resultado de la ley de control
-                    if 'gradient' in self.controller_type or 'ML3' in self.controller_type:
-                        dx += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_x
-                        dy += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_y
-                        dz += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_z
-                    # ML como término adicional & ML en consenso + Proyección
-                    if 'ML1' in self.controller_type or 'ML2' in self.controller_type:
-                        projection = self.geometry.projection(self.pose.position)
-                        dx += - self.k * agent.k * (self.pose.position.x - projection.x)
-                        dy += - self.k * agent.k * (self.pose.position.y - projection.y)
-                        dz += - self.k * agent.k * (self.pose.position.z - projection.z)
-                else:
-                    if agent.id == 'cone':
-                        if 'gradient' in self.controller_type:
-                            fpi = self.geometry.value(self.pose.position)
-                            k = 0.25
-                            dx += - k * self.k * agent.k * fpi * \
-                                (error_x / pow(self.geometry.a, 2))
-                            dy += - k * self.k * agent.k * fpi * \
-                                (error_y / pow(self.geometry.a, 2))
-                            dz += k * self.k * agent.k * fpi * \
-                                ((error_z - self.geometry.c) / pow(self.geometry.c, 2))
-                        # ML como término adicional & ML en consenso + Proyección
-                        if 'ML1' in self.controller_type or 'ML2' in self.controller_type:
-                            projection = self.geometry.projection(self.pose.position)
-                            dx += - self.k * agent.k * (self.pose.position.x - projection.x)
-                            dy += - self.k * agent.k * (self.pose.position.y - projection.y)
-                            dz += - self.k * agent.k * (self.pose.position.z - projection.z)
-                    else:
-                        if agent.id == 'ellipsoid':
-                            fpi = self.geometry.value(self.pose.position)
-                            dx += - self.k * agent.k * fpi * (error_x / pow(self.geometry.a, 2))
-                            dy += - self.k * agent.k * fpi * (error_y / pow(self.geometry.b, 2))
-                            dz += - self.k * agent.k * fpi * (error_z / pow(self.geometry.c, 2))
-                        else:
-                            # ML en consenso + Proyección
-                            if 'ML2' in self.controller_type:
-                                error_x = projection.x - agent.pose.position.x
-                                error_y = projection.y - agent.pose.position.y
-                                error_z = projection.z - agent.pose.position.z
+        for agent in self.agent_list:
+            if not agent.id.find("line") == -1:
+                nearest = PoseStamped()
+                nearest.header.frame_id = "map"
+                gamma = -np.dot([agent.point.x - pose.position.x,
+                                 agent.point.y - pose.position.y,
+                                 agent.point.z - pose.position.z],
+                                [agent.vector.x,
+                                 agent.vector.y,
+                                 agent.vector.z]) / agent.mod
+                nearest.pose.position.x = agent.point.x + gamma * agent.vector.x
+                nearest.pose.position.y = agent.point.y + gamma * agent.vector.y
+                nearest.pose.position.z = agent.point.z + gamma * agent.vector.z
+                agent.gtpose_callback(nearest)
 
-                                distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
-                                x = - self.k * agent.k * (distance - pow(agent.d, 2)) * error_x
-                                y = - self.k * agent.k * (distance - pow(agent.d, 2)) * error_y
-                                z = - self.k * agent.k * (distance - pow(agent.d, 2)) * error_z
-
-                                dx1 = pxx * x + pxy * y + pxz * z
-                                dy1 = pxy * x + pyy * y + pyz * z
-                                dz1 = pxz * x + pyz * y + pzz * z
-                                dx += dx1
-                                dy += dy1
-                                dz += dz1
-                            else:
-                                # COMUN
-                                distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
-                                dx += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_x
-                                dy += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_y
-                                dz += - self.k * agent.k * (distance - pow(agent.d, 2)) * error_z
-
-                if not self.driver_cfg['digital_twin']:
-                    msg_data = Float64()
-                    aux = sqrt(distance)
-                    msg_data.data = aux
-                    agent.publisher_data_.publish(msg_data)
-                    # error = abs(aux - agent.d)
-                    # msg_data.data = agent.last_iae + (agent.last_error + error) *
-                    # self.task_period /2
-                    # agent.last_error = error
-                    # agent.publisher_iae_.publish(msg_data)
-                    # agent.last_iae = msg_data.data
-                    msg_data.data = distance - pow(agent.d, 2)
-                    agent.publisher_error_.publish(msg_data)
-                    msg_error.data += msg_data.data
-                    # if not self.Fixed_z:
-                    # self.node.get_logger().debug('Agent %s: d*: %.2f d: %.2f e^2: %.2f dx: %.2f
-                    # dy: %.2f dz: %.2f ' % (agent.id, agent.d, aux, msg_data.data, delta_x,
-                    # delta_y, delta_z))
-                    # else:
-                    # self.node.get_logger().debug('Agent %s: e^2: %.2f dx: %.2f dy: %.2f dz: %.2f
-                    # ' % (agent.id, msg_data.data, dx, dy, dz))
-
-            if not self.continuous:
-                delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-                if not self.eval_threshold(0.0, delta):
-                    return
-
-            msg = Bool()
-            msg.data = True
-            self.event_x.publish(msg)
-
-            # ML en la salida
-            if 'ML3' in self.controller_type:
-                px = self.pose.position.x + dx
-                py = self.pose.position.y + dy
-                pz = self.pose.position.z + dz - 0.6
-                mod_p = sqrt(pow(px, 2) + pow(py, 2) + pow(pz, 2))
-                px = (px / mod_p) * self.R
-                py = (py / mod_p) * self.R
-                pz = (pz / mod_p) * self.R + 0.6
-                d1 = sqrt(pow(self.pose.position.x - px, 2) +
-                          pow(self.pose.position.y - py, 2) + pow(self.pose.position.z - pz, 2))
-                d2 = sqrt(pow(self.pose.position.x + px, 2) +
-                          pow(self.pose.position.y + py, 2) + pow(self.pose.position.z + pz, 2))
-                if d1 < d2:
-                    c = 1.0
-                else:
-                    c = -1.0
-
-                dx = c * px - self.pose.position.x
-                dy = c * py - self.pose.position.y
-                dz = c * pz - self.pose.position.z
-
-                if '_v' in self.controller_type:
-                    dx = (dx - self.pose.position.x)
-                    dy = (dy - self.pose.position.y)
-                    dz = (dz - self.pose.position.z)
-
-            msg = Float64MultiArray()
-            mod = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-            msg.data = [round(dx, 3), round(dy, 3), round(dz, 3), self.N, mod]
-            msg.layout.data_offset = 0
-            msg.layout.dim.append(MultiArrayDimension())
-            msg.layout.dim[0].label = 'data'
-            msg.layout.dim[0].size = 5
-            msg.layout.dim[0].stride = 1
-            self.publisher['mrs_data'].publish(msg)
-            msg_data = Float64()
-            msg_data.data = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-            self.publisher['mrs_data_mod'].publish(msg_data)
-
-            if abs(msg_data.data) > self.ul:
-                dx = (dx / msg_data.data) * self.ul
-                dy = (dy / msg_data.data) * self.ul
-                dz = (dz / msg_data.data) * self.ul
-
-            if self.pose.position.z < 0.6 and dz < 0.0 and '_v' in self.controller_type:
-                dz = 0.0
-
-            if self.pose.position.z > 3.0 and dz > 0.0 and '_v' in self.controller_type:
-                dz = 0.0
-
-            mod = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dx, 2))
-            msg.data = [round(dx, 3), round(dy, 3), round(dz, 3), self.N, mod]
-            self.publisher['mrs_data_gt'].publish(msg)
-            msg_data = Float64()
-            msg_data.data = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dx, 2))
-            self.publisher['mrs_data_gt_mod'].publish(msg_data)
-
-            if '_v' in self.controller_type:
-                self.target_pose.pose.position.x = self.pose.position.x
-                self.target_pose.pose.position.y = self.pose.position.y
-                self.target_pose.pose.position.z = self.pose.position.z
-                self.target_twist.linear.x = dx
-                self.target_twist.linear.y = dy
-                self.target_twist.linear.z = dz
+            error_x = pose.position.x - agent.pose.position.x
+            error_y = pose.position.y - agent.pose.position.y
+            error_z = pose.position.z - agent.pose.position.z
+            distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
+            if agent.id == 'origin' or agent.id == 'sphere':
+                # Gradiente & ML para proyectar el resultado de la ley de control
+                if 'gradient' in ctype or 'ML3' in ctype:
+                    dx += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_x
+                    dy += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_y
+                    dz += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_z
+                # ML como término adicional & ML en consenso + Proyección
+                if 'ML1' in ctype or 'ML2' in ctype:
+                    projection = self.geometry.projection(pose.position)
+                    dx += - k_task * agent.k * (pose.position.x - projection.x)
+                    dy += - k_task * agent.k * (pose.position.y - projection.y)
+                    dz += - k_task * agent.k * (pose.position.z - projection.z)
+            elif agent.id == 'cone':
+                if 'gradient' in ctype:
+                    fpi = self.geometry.value(pose.position)
+                    k = 0.25
+                    dx += - k * k_task * agent.k * fpi * (error_x / pow(self.geometry.a, 2))
+                    dy += - k * k_task * agent.k * fpi * (error_y / pow(self.geometry.a, 2))
+                    dz += k * k_task * agent.k * fpi * ((error_z - self.geometry.c) / pow(self.geometry.c, 2))
+                # ML como término adicional & ML en consenso + Proyección
+                if 'ML1' in ctype or 'ML2' in ctype:
+                    projection = self.geometry.projection(pose.position)
+                    dx += - k_task * agent.k * (pose.position.x - projection.x)
+                    dy += - k_task * agent.k * (pose.position.y - projection.y)
+                    dz += - k_task * agent.k * (pose.position.z - projection.z)
+            elif agent.id == 'ellipsoid':
+                fpi = self.geometry.value(pose.position)
+                dx += - k_task * agent.k * fpi * (error_x / pow(self.geometry.a, 2))
+                dy += - k_task * agent.k * fpi * (error_y / pow(self.geometry.b, 2))
+                dz += - k_task * agent.k * fpi * (error_z / pow(self.geometry.c, 2))
+            elif 'ML2' in ctype:
+                # ML en consenso + Proyección
+                error_x = projection.x - agent.pose.position.x
+                error_y = projection.y - agent.pose.position.y
+                error_z = projection.z - agent.pose.position.z
+                distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
+                x = - k_task * agent.k * (distance - pow(agent.d, 2)) * error_x
+                y = - k_task * agent.k * (distance - pow(agent.d, 2)) * error_y
+                z = - k_task * agent.k * (distance - pow(agent.d, 2)) * error_z
+                dx += pxx * x + pxy * y + pxz * z
+                dy += pxy * x + pyy * y + pyz * z
+                dz += pxz * x + pyz * y + pzz * z
             else:
-                self.target_pose.pose.position.x = self.pose.position.x + dx
-                self.target_pose.pose.position.y = self.pose.position.y + dy
-                self.target_pose.pose.position.z = self.pose.position.z + dz
+                # COMUN
+                dx += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_x
+                dy += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_y
+                dz += - k_task * agent.k * (distance - pow(agent.d, 2)) * error_z
 
+            if not self.driver_cfg['digital_twin']:
+                msg_data = Float64()
+                msg_data.data = sqrt(distance)
+                agent.publisher_data_.publish(msg_data)
+                msg_data.data = distance - pow(agent.d, 2)
+                agent.publisher_error_.publish(msg_data)
+                msg_error.data += msg_data.data
+
+        if not self.driver_cfg['task_contr_protocol']:
             delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-            angles = tf_transformations.euler_from_quaternion(
-                (self.pose.orientation.x,
-                 self.pose.orientation.y,
-                 self.pose.orientation.z,
-                 self.pose.orientation.w))
-            '''
-            mean = delta/len(self.state)
-            for i in range(0,len(self.state)-1):
-                self.state[i] = self.state[i+1]
-                mean += self.state[i]/len(self.state)
+            if not self.eval_threshold(0.0, delta):
+                return
 
-            self.state[len(self.state)-1] = delta
+        msg = Bool()
+        msg.data = True
+        self.publisher['event_fx'].publish(msg)
 
-            if mean < 0.05 and self.update_gain:
-                self.node.get_logger().info('Agent %s: Gain updated' % (self.id))
-                self.update_gain = False
-                for agent in self.agent_list:
-                    if agent.id == 'origin':
-                        agent.k = 1.0
-            '''
-            if delta < 0.01:
-                roll = angles[0]
-                pitch = angles[1]
-                yaw = angles[2]
-            else:
-                h = sqrt(pow(dx, 2) + pow(dy, 2))
-                roll = 0.0
-                pitch = -atan2(dz, h)
-                yaw = atan2(dy, dx)  # noqa: F841 -- ver AUDIT.md (rama doc): posible bug,
-                # 0.0 en vez de yaw en la línea de abajo (pose_gradient_controller() sí usa yaw)
+        # ML en la salida: el punto pose+d se lleva a la esfera
+        if 'ML3' in ctype:
+            o = self.geometry.origin
+            px = pose.position.x + dx - o.x
+            py = pose.position.y + dy - o.y
+            pz = pose.position.z + dz - o.z
+            mod_p = sqrt(pow(px, 2) + pow(py, 2) + pow(pz, 2))
+            px = (px / mod_p) * self.geometry.R + o.x
+            py = (py / mod_p) * self.geometry.R + o.y
+            pz = (pz / mod_p) * self.geometry.R + o.z
+            d1 = sqrt(pow(pose.position.x - px, 2) + pow(pose.position.y - py, 2) + pow(pose.position.z - pz, 2))
+            d2 = sqrt(pow(pose.position.x + px, 2) + pow(pose.position.y + py, 2) + pow(pose.position.z + pz, 2))
+            c = 1.0 if d1 < d2 else -1.0
+            # Incremento hasta el punto de la esfera (vale para _p y como velocidad para _v;
+            # la versión original restaba la posición una segunda vez en _v)
+            dx = c * px - pose.position.x
+            dy = c * py - pose.position.y
+            dz = c * pz - pose.position.z
 
-            q = tf_transformations.quaternion_from_euler(roll, pitch, 0.0)
-            self.target_pose.pose.orientation.x = q[0]
-            self.target_pose.pose.orientation.y = q[1]
-            self.target_pose.pose.orientation.z = q[2]
-            self.target_pose.pose.orientation.w = q[3]
-            self.target_pose.header.stamp = self.node.get_clock().now().to_msg()
-            self.publisher_goalpose.publish(self.target_pose)
-            self.publisher_global_error_.publish(msg_error)
+        self.publish_mrs_data('mrs_data', dx, dy, dz)
 
-            self.node.get_logger().debug(
-                'Formation: X: %.2f->%.2f Y: %.2f->%.2f Z: %.2f->%.2f' %
-                (self.pose.position.x,
-                 self.target_pose.pose.position.x,
-                 self.pose.position.y,
-                 self.target_pose.pose.position.y,
-                 self.pose.position.z,
-                 self.target_pose.pose.position.z))
-            if self.target_pose.pose.position.z < 0.6:
-                self.target_pose.pose.position.z = 0.6
+        mod = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
+        if mod > self.ul:
+            dx = (dx / mod) * self.ul
+            dy = (dy / mod) * self.ul
+            dz = (dz / mod) * self.ul
 
-            if self.target_pose.pose.position.z > 3.0:
-                self.target_pose.pose.position.z = 3.0
+        if self.velocity_mode():
+            if pose.position.z < 0.6 and dz < 0.0:
+                dz = 0.0
+            if pose.position.z > 3.0 and dz > 0.0:
+                dz = 0.0
+
+        self.publish_mrs_data('mrs_data_gt', dx, dy, dz)
+
+        delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
+        angles = tf_transformations.euler_from_quaternion(
+            (pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w))
+        if delta < 0.01:
+            roll, pitch = angles[0], angles[1]
+        else:
+            roll = 0.0
+            pitch = -atan2(dz, sqrt(pow(dx, 2) + pow(dy, 2)))
+        # Guiñada fija a 0 (igual que la versión original): en formación por distancias
+        # el dron no gira hacia la dirección de avance.
+        self.publish_formation_target(dx, dy, dz, roll, pitch, 0.0, 3.0)
+        self.publisher['global_error'].publish(msg_error)
 
     def pose_gradient_controller(self):
-        if self.formation:
-            dx = dy = dz = 0
-            for agent in self.agent_list:
-                error_x = self.pose.position.x - agent.pose.position.x
-                error_y = self.pose.position.y - agent.pose.position.y
-                error_z = self.pose.position.z - agent.pose.position.z
-                distance = pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2)
-                d = sqrt(distance)
-                dx += self.k * agent.k * (pow(agent.x, 2) - pow(error_x, 2)) * error_x / d
-                dy += self.k * agent.k * (pow(agent.y, 2) - pow(error_y, 2)) * error_y / d
-                dz += self.k * agent.k * (pow(agent.z, 2) - pow(error_z, 2)) * error_z / d
+        if not self.variables['formation'] or self.variables['disconnect']:
+            return
+        pose = self.variables['pose']
+        k_task = self.driver_cfg['task_contr_gain']
+        dx = dy = dz = 0.0
+        for agent in self.agent_list:
+            error_x = pose.position.x - agent.pose.position.x
+            error_y = pose.position.y - agent.pose.position.y
+            error_z = pose.position.z - agent.pose.position.z
+            d = sqrt(pow(error_x, 2) + pow(error_y, 2) + pow(error_z, 2))
+            if d < 1e-6:
+                continue
+            dx += k_task * agent.k * (pow(agent.x, 2) - pow(error_x, 2)) * error_x / d
+            dy += k_task * agent.k * (pow(agent.y, 2) - pow(error_y, 2)) * error_y / d
+            dz += k_task * agent.k * (pow(agent.z, 2) - pow(error_z, 2)) * error_z / d
 
-            if not self.continuous:
-                delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-                if not self.eval_threshold(0.0, delta):
-                    return
-
-            msg = Bool()
-            msg.data = True
-            self.event_x.publish(msg)
-
-            if dx > self.ul:
-                dx = self.ul
-            if dx < self.ll:
-                dx = self.ll
-            if dy > self.ul:
-                dy = self.ul
-            if dy < self.ll:
-                dy = self.ll
-            if dz > self.ul:
-                dz = self.ul
-            if dz < self.ll:
-                dz = self.ll
-
-            self.target_pose.pose.position.x = self.pose.position.x + dx
-            self.target_pose.pose.position.y = self.pose.position.y + dy
-            self.target_pose.pose.position.z = self.pose.position.z + dz
-
+        if not self.driver_cfg['task_contr_protocol']:
             delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
-            angles = tf_transformations.euler_from_quaternion(
-                (self.pose.orientation.x,
-                 self.pose.orientation.y,
-                 self.pose.orientation.z,
-                 self.pose.orientation.w))
+            if not self.eval_threshold(0.0, delta):
+                return
 
-            if delta < 0.05:
-                roll = angles[0]
-                pitch = angles[1]
-                yaw = angles[2]
-            else:
-                h = sqrt(pow(dx, 2) + pow(dy, 2))
-                roll = 0.0
-                pitch = -atan2(dz, h)
-                yaw = atan2(dy, dx)
+        msg = Bool()
+        msg.data = True
+        self.publisher['event_fx'].publish(msg)
 
-            q = tf_transformations.quaternion_from_euler(roll, pitch, yaw)
-            self.target_pose.pose.orientation.x = q[0]
-            self.target_pose.pose.orientation.y = q[1]
-            self.target_pose.pose.orientation.z = q[2]
-            self.target_pose.pose.orientation.w = q[3]
-            self.target_pose.header.stamp = self.node.get_clock().now().to_msg()
-            self.publisher_goalpose.publish(self.target_pose)
+        dx = min(max(dx, self.ll), self.ul)
+        dy = min(max(dy, self.ll), self.ul)
+        dz = min(max(dz, self.ll), self.ul)
 
-            self.node.get_logger().debug(
-                'Formation: X: %.2f->%.2f Y: %.2f->%.2f Z: %.2f->%.2f' %
-                (self.pose.position.x,
-                 self.target_pose.pose.position.x,
-                 self.pose.position.y,
-                 self.target_pose.pose.position.y,
-                 self.pose.position.z,
-                 self.target_pose.pose.position.z))
-            if self.target_pose.pose.position.z < 0.6:
-                self.target_pose.pose.position.z = 0.6
-
-            if self.target_pose.pose.position.z > 2.5:
-                self.target_pose.pose.position.z = 2.5
+        delta = sqrt(pow(dx, 2) + pow(dy, 2) + pow(dz, 2))
+        angles = tf_transformations.euler_from_quaternion(
+            (pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w))
+        if delta < 0.05:
+            roll, pitch, yaw = angles
+        else:
+            roll = 0.0
+            pitch = -atan2(dz, sqrt(pow(dx, 2) + pow(dy, 2)))
+            yaw = atan2(dy, dx)
+        self.publish_formation_target(dx, dy, dz, roll, pitch, yaw, 2.5)
 
     def eval_threshold(self, signal, ref):
-        # Disabled alternative noise (Cn) estimate, kept for reference:
-        # mean = signal/len(self.noise)
-        # for i in range(0,len(self.noise)-2):
-        #     self.noise[i] = self.noise[i+1]
-        #     mean += self.noise[i]/len(self.noise)
-        #
-        # self.noise[len(self.noise)-1] = signal
-        #
-        # trigger_cn = 0.0
-        # for i in range(0,len(self.noise)-1):
-        #     if abs(self.noise[i]-mean) > trigger_cn:
-        #         trigger_cn = self.noise[i]-mean
-        trigger_cn = 0.0
-
-        # a
-        a = self.trigger_ai * abs(signal - ref)
-        if a > self.trigger_ai:
-            a = self.trigger_ai
-
-        # Threshold
-        self.th = self.trigger_co + a + trigger_cn
-        self.inc = abs(abs(ref - signal) - self.trigger_last_signal)
-        # Delta Error
-        if (self.inc >= abs(self.th)):
-            self.trigger_last_signal = abs(ref - signal)
+        """Disparo por eventos de la ley de formación (umbrales task.controller.threshold)."""
+        v = self.variables
+        a = min(v['trigger_ai'] * abs(signal - ref), v['trigger_ai'])
+        th = v['trigger_co'] + a
+        inc = abs(abs(ref - signal) - v['trigger_last_signal'])
+        if inc >= abs(th):
+            v['trigger_last_signal'] = abs(ref - signal)
             return True
-
         return False
 
     def update_position_relay(self, error):
@@ -910,14 +740,15 @@ class CrazyflieWebotsDriver:
                 self.variables['path'].poses.append(PoseStamp)
                 self.publisher['path'].publish(self.variables['path'])
             self.publisher['pose_publisher_gt'].publish(PoseStamp)
-            if 'ML2' in self.driver_cfg['controller_type']:
-                PoseStamp.pose.position = self.geometry.projection(self.pose.position)
+            if 'ML2' in self.variables['controller_type'] and hasattr(self, 'geometry'):
+                # PRF: los vecinos ven la posición proyectada sobre la superficie
+                PoseStamp.pose.position = self.geometry.projection(self.variables['pose'].position)
             self.publisher['pose_publisher'].publish(PoseStamp)
             self.variables['last_pose'] = copy.deepcopy(self.variables['pose'])
 
         # Position Controller
         # Z Controller
-        if (not self.variables['formation'] or '_p' in self.variables['controller_type']) and self.driver_cfg['control_mode'] == 'HighLevel':
+        if not self.velocity_mode() and self.driver_cfg['control_mode'] == 'HighLevel':
             if self.z_controller.eval_threshold(z_global, self.variables['target_pose'].pose.position.z) or self.driver_cfg['controller_protocol']:
                 self.z_controller.error[0] = (self.variables['target_pose'].pose.position.z - z_global)
                 dtz = self.robot.getTime() - self.z_controller.past_time
@@ -949,7 +780,7 @@ class CrazyflieWebotsDriver:
             cmd_thrust = self.w_controller.last_value * 1000 + 38000
 
         # X-Y Controller
-        if (not self.variables['formation'] or '_p' in self.variables['controller_type']) and self.driver_cfg['control_mode'] == 'HighLevel':
+        if not self.velocity_mode() and self.driver_cfg['control_mode'] == 'HighLevel':
             # X Controller
             if self.x_controller.eval_threshold(x_global, self.variables['target_pose'].pose.position.x) or self.driver_cfg['controller_protocol']:
                 self.x_controller.error[0] = self.variables['target_pose'].pose.position.x - x_global
@@ -973,17 +804,18 @@ class CrazyflieWebotsDriver:
             else:
                 self.variables['target_twist'].linear.y = self.y_controller.last_value
 
-        # dX-dY Controller
-        if self.u_controller.eval_threshold(vx_global, self.variables['target_twist'].linear.x) or self.driver_cfg['controller_protocol']:
-            self.u_controller.error[0] = (self.variables['target_twist'].linear.x - vx_global) * cos(yaw) + (self.variables['target_twist'].linear.y - vy_global) * sin(yaw)
+        # dX-dY Controller (sobre la referencia suavizada)
+        vx_ref, vy_ref = self.shape_xy_velocity(self.variables['target_twist'].linear.x, self.variables['target_twist'].linear.y, dt)
+        if self.u_controller.eval_threshold(vx_global, vx_ref) or self.driver_cfg['controller_protocol']:
+            self.u_controller.error[0] = (vx_ref - vx_global) * cos(yaw) + (vy_ref - vy_global) * sin(yaw)
             dtu = self.robot.getTime() - self.u_controller.past_time
             pitch_ref = self.u_controller.update(dtu)
             self.u_controller.past_time = self.robot.getTime()
         else:
             pitch_ref = self.u_controller.last_value
 
-        if self.v_controller.eval_threshold(vy_global, self.variables['target_twist'].linear.y) or self.driver_cfg['controller_protocol']:
-            self.v_controller.error[0] = -(self.variables['target_twist'].linear.x - vx_global) * sin(yaw) + (self.variables['target_twist'].linear.y - vy_global) * cos(yaw)
+        if self.v_controller.eval_threshold(vy_global, vy_ref) or self.driver_cfg['controller_protocol']:
+            self.v_controller.error[0] = -(vx_ref - vx_global) * sin(yaw) + (vy_ref - vy_global) * cos(yaw)
             dtv = self.robot.getTime() - self.v_controller.past_time
             roll_ref = self.v_controller.update(dtv)
             self.v_controller.past_time = self.robot.getTime()
@@ -1024,11 +856,12 @@ class CrazyflieWebotsDriver:
 
         # Rate Controller
         self.dpitch_controller.error[0] = dpitch_ref - degrees(pitch_rate)
-        delta_pitch = self.dpitch_controller.update(dt)
+        # Derivada sobre la medida: sin pico cuando cambia la referencia de velocidad angular
+        delta_pitch = self.dpitch_controller.update(dt, measurement=degrees(pitch_rate))
         self.droll_controller.error[0] = droll_ref - degrees(roll_rate)
-        delta_roll = self.droll_controller.update(dt)
+        delta_roll = self.droll_controller.update(dt, measurement=degrees(roll_rate))
         self.dyaw_controller.error[0] = dyaw_ref - degrees(yaw_rate)
-        delta_yaw = self.dyaw_controller.update(dt)
+        delta_yaw = self.dyaw_controller.update(dt, measurement=degrees(yaw_rate))
 
         if self.driver_cfg['data_rate_enable']:
             msg = Float64MultiArray()

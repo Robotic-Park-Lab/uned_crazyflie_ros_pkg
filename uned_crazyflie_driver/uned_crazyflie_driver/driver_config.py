@@ -55,7 +55,8 @@ from geometry_msgs.msg import Twist, Pose, Point, PoseStamped, Vector3
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry, Path
 
-def resolve_driver_config(config, node):
+def resolve_driver_config(config, node=None):
+    log = node.info if node is not None else (lambda *_: None)
     resolved = {}
 
     resolved['name'] = config.get('name', 'dron00')
@@ -65,11 +66,14 @@ def resolve_driver_config(config, node):
 
     # Controlador Interno
     resolved['control_mode'] = config.get('control_mode', 'HighLevel')
-    node.info('Crazyflie %s::Control Mode: %s!' % (resolved['name'], resolved['control_mode']))
+    log('Crazyflie %s::Control Mode: %s!' % (resolved['name'], resolved['control_mode']))
     resolved['controller_type'] = config.get('controller', {}).get('type', 'pid')
     resolved['eomas'] = 3.14
+    # Los lee Crazyflie_ROS2 (crazyflie_agent.py) para elegir el controlador de bajo nivel
+    resolved['controller_IPC'] = resolved['controller_type'] == 'ipc'
+    resolved['controller_PID'] = not resolved['controller_IPC']
     resolved['controller_protocol'] = config.get('controller', {}).get('protocol', 'Continuous') == 'Continuous'
-    node.info('Crazyflie %s::Controller Type: %s!' % (resolved['name'], resolved['controller_type']))
+    log('Crazyflie %s::Controller Type: %s!' % (resolved['name'], resolved['controller_type']))
 
     # Comunicación
     communication = config.get('communication', {})
@@ -92,24 +96,22 @@ def resolve_driver_config(config, node):
     resolved['mars_data_enable'] = config.get('mars_data', {}).get('enable', False)
     resolved['data_enable'] = config.get('data', {}).get('enable', False)
     
-    if "task" in config:
-        task = config.get('task', {})
-        resolved['task_type'] = task.get('type', 'distance')
-        resolved['task_role'] = task.get('role', 'consensus')
-        resolved['task_enable'] = task.get('enable', False)
-        resolved['task_onboard'] = task.get('Onboard', False)
-        if "controller" in task:
-            controller = task.get('controller', {})
-            resolved['task_contr_type'] = controller.get('type', 'gradient')
-            resolved['task_contr_protocol'] = controller.get('protocol', 'Continuous') == 'Continuous'
-            resolved['task_contr_period'] = controller.get('period', 0.1)
-            resolved['task_contr_ul'] = controller.get('upperLimit', 0.1)
-            resolved['task_contr_ll'] = controller.get('lowerLimit', -0.1)
-            resolved['task_contr_gain'] = controller.get('gain', 0.05)
-            threshold = controller.get('threshold', {})
-            resolved['task_contr_th_ai'] = threshold.get('ai', 0.05)
-            resolved['task_contr_th_co'] = threshold.get('co', 0.05)
-        
+    # Tarea de formación: claves siempre presentes (valores por defecto si faltan en el YAML)
+    task = config.get('task', {}) or {}
+    resolved['task_type'] = task.get('type', 'distance')
+    resolved['task_role'] = task.get('role', 'consensus')
+    resolved['task_enable'] = task.get('enable', False)
+    resolved['task_onboard'] = task.get('Onboard', False)
+    controller = task.get('controller', {}) or {}
+    resolved['task_contr_type'] = controller.get('type', 'gradient')
+    resolved['task_contr_protocol'] = controller.get('protocol', 'Continuous') == 'Continuous'
+    resolved['task_contr_period'] = controller.get('period', 0.1)
+    resolved['task_contr_ul'] = controller.get('upperLimit', 0.1)
+    resolved['task_contr_ll'] = controller.get('lowerLimit', -0.1)
+    resolved['task_contr_gain'] = controller.get('gain', 0.05)
+    threshold = controller.get('threshold', {}) or {}
+    resolved['task_contr_th_ai'] = threshold.get('ai', 0.05)
+    resolved['task_contr_th_co'] = threshold.get('co', 0.05)
 
     return resolved
 

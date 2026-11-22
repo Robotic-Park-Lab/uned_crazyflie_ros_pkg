@@ -27,7 +27,11 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 """
-Agent usado por crazyflie_agent.py para el seguimiento de vecinos en formación.
+Agent usado por crazyflie_agent.py (Crazyflie_ROS2) y webots_driver.py
+(CrazyflieWebotsDriver) para el seguimiento de vecinos en formación.
+
+Del padre solo usa: driver_cfg, id, agent_list, current_pose(), is_physical()
+y, en el robot físico con tarea a bordo, scf.
 
 Seguimiento por distancia o por punto fijo, con publicación de marcadores
 RViz. No es la misma clase que uned_crazyflie_missions/agent.py (mucho más
@@ -79,7 +83,7 @@ class Agent():
                 self.k = self.k
             self.sub_pose_ = self.node.create_subscription(
                 PoseStamped, '/' + self.id + '/local_pose', self.gtpose_callback, 10)
-            if self.parent.driver_cfg['task_onboard'] and self.parent.driver_cfg['physical']:
+            if self.parent.driver_cfg['task_onboard'] and self.parent.is_physical():
                 parent.scf.cf.high_level_commander.new_neighbour(self.idn, self.d, self.k)
         if not self.parent.driver_cfg['digital_twin']:
             self.sub_d_ = self.node.create_subscription(Float64, self.parent.id + '/' + self.id + '/d', self.d_callback, 10)
@@ -99,14 +103,14 @@ class Agent():
 
     def d_callback(self, msg):
         self.d = msg.data
-        if self.parent.physical:
+        if self.parent.driver_cfg['task_onboard'] and self.parent.is_physical():
             self.parent.scf.cf.high_level_commander.update_distance(self.idn, self.d)
         self.node.get_logger().info('Agent: %s: new d: %.2f' % (self.id, self.d))
 
     def gtpose_callback(self, msg):
         self.pose = msg.pose
         # and not self.disconnect and self.parent.formation and self.parent.physical:
-        if self.parent.config['task']['Onboard'] and self.parent.config['type'] != 'virtual':
+        if self.parent.driver_cfg['task_onboard'] and self.parent.is_physical():
             self.parent.scf.cf.high_level_commander.update_neighbour(
                 self.idn, self.pose.position.x, self.pose.position.y, self.pose.position.z)
         if not self.disconnect and not self.parent.driver_cfg['digital_twin']:
@@ -115,10 +119,11 @@ class Agent():
                 (msg.pose.position.x, msg.pose.position.y, msg.pose.position.z))
 
             line = Marker()
+            own = self.parent.current_pose()
             p0 = Point()
-            p0.x = self.parent.pose.position.x
-            p0.y = self.parent.pose.position.y
-            p0.z = self.parent.pose.position.z
+            p0.x = own.position.x
+            p0.y = own.position.y
+            p0.z = own.position.z
 
             p1 = Point()
             p1.x = self.pose.position.x

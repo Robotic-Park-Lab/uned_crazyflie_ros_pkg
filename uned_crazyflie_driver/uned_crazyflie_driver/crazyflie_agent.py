@@ -137,6 +137,13 @@ class Crazyflie_ROS2():
 
         self.initialize()
 
+    def current_pose(self):
+        """Pose actual del dron (interfaz común con CrazyflieWebotsDriver, la usa Agent)."""
+        return self.pose
+
+    def is_physical(self):
+        return self.physical
+
     def virtualCrazyflie(self):
         # Motores, sensores y los 12 PID en cascada: compartidos con
         # CrazyflieWebotsDriver vía uned_crazyflie_driver.webots_bootstrap
