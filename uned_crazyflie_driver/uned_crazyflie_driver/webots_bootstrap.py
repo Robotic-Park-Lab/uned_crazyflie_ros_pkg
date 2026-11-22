@@ -85,7 +85,7 @@ def init_webots_cascade_controllers():
     """Los 12 PIDController en cascada: posición, velocidad, actitud y rate."""
     return {
         # Position
-        'z_controller': PIDController(1.0, 0.0, 0.0, 0.0, 100, 1.0, -1.0, 0.1, 0.01),
+        'z_controller': PIDController(1.0, 0.0, 0.0, 0.0, 100, 0.5, -0.5, 0.1, 0.01),
         'x_controller': PIDController(1.0, 0.0, 0.0, 0.0, 100, 0.5, -0.5, 0.1, 0.01),
         'y_controller': PIDController(1.0, 0.0, 0.0, 0.0, 100, 0.5, -0.5, 0.1, 0.01),
         # Velocity

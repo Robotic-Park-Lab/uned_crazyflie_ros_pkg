@@ -46,32 +46,63 @@ class PIDController():
                       0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         self.past_time = 0.0
         self.last_value = 0.0
+        self.last_measurement = None
         self.th = 0.0
         self.rele = False
         self.range = 20.0
         self.cmd = 60.0
 
-    def update(self, dt):
+    def update(self, dt, measurement=None):
+        """Paso del PID con derivada filtrada (Td, Nd) y salida limitada.
+
+        Si se pasa `measurement`, la derivada actúa sobre la medida y no sobre el error
+        (derivative on measurement): un salto de la referencia ya no produce un pico en la
+        salida (derivative kick). La forma discreta es la de Åström (Euler hacia atrás):
+            D_k = Td/(Td + Nd*dt) * D_{k-1} - Kd*Nd/(Td + Nd*dt) * (y_k - y_{k-1})
+        (antes el primer factor estaba escrito Td/(Td + Nd + dt)).
+        Con límites definidos, el integrador no acumula mientras la salida está saturada
+        en el mismo sentido que el error (anti-windup por integración condicional).
+        """
         P = self.Kp * self.error[0]
-        self.integral = self.integral + self.Ki * self.error[1] * dt
-        self.derivative = (self.Td / (self.Td + self.Nd + dt)) * self.derivative + \
-            (self.Kd * self.Nd / (self.Td + self.Nd * dt)) * (self.error[0] - self.error[1])
-        out = P + self.integral + self.derivative
+        integral = self.integral + self.Ki * self.error[1] * dt
+        den = self.Td + self.Nd * dt
+        if den > 0.0:
+            if measurement is None:
+                delta = self.error[0] - self.error[1]
+            else:
+                if self.last_measurement is None:
+                    self.last_measurement = measurement
+                delta = -(measurement - self.last_measurement)
+                self.last_measurement = measurement
+            self.derivative = (self.Td / den) * self.derivative + (self.Kd * self.Nd / den) * delta
+        out = P + integral + self.derivative
 
         if not self.UpperLimit == 0.0:
-            # out_i = out
             if out > self.UpperLimit:
                 out = self.UpperLimit
-            if out < self.LowerLimit:
+                if self.error[0] < 0.0:
+                    self.integral = integral
+            elif out < self.LowerLimit:
                 out = self.LowerLimit
-
-            # self.integral = self.integral - (out-out_i) * sqrt(self.Kp/self.Ki)
+                if self.error[0] > 0.0:
+                    self.integral = integral
+            else:
+                self.integral = integral
+        else:
+            self.integral = integral
 
         self.error[1] = self.error[0]
 
         self.last_value = out
 
         return out
+
+    def reset(self):
+        self.integral = 0.0
+        self.derivative = 0.0
+        self.error = [0.0, 0.0]
+        self.last_value = 0.0
+        self.last_measurement = None
 
     def rele_update(self, dt):
         if not self.rele:
