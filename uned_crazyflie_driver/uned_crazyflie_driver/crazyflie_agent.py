@@ -715,6 +715,16 @@ class Crazyflie_ROS2():
                     self.target_pose.pose.position.y,
                     self.target_pose.pose.position.z)
 
+    # ------------------------------------------------------------------------------------------
+    # NAVEGACION: punto de entrada de los objetivos de posición de este robot (Crazyflie real).
+    # El driver NO planifica: el controlador de posición persigue en línea recta el último
+    # target_pose recibido. La navegación con obstáculos (A*, RRT, campos de potencial, híbrida)
+    # está fuera del driver, en el nodo navegacion/navegacion.py que genera el configurador web
+    # (https://robotic-park-lab.github.io/configurador/, fuente en configurador/navegacion.py):
+    #   supervisor --<robot>/nav_goal--> navegacion.py --<robot>/target_pose--> este callback
+    # Para cambiar cómo navega un robot, edita navegacion.py (funciones marcadas con NAVEGACION:);
+    # para integrarla aquí, sustituye este callback por la llamada a tu planificador.
+    # ------------------------------------------------------------------------------------------
     def targetpose_callback(self, msg):
         self.cmd_motion_.x = msg.pose.position.x
         self.cmd_motion_.y = msg.pose.position.y
