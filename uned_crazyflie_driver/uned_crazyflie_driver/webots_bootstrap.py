@@ -91,7 +91,10 @@ def init_webots_cascade_controllers():
         # Velocity
         'w_controller': PIDController(25.0, 15.0, 0.0, 0.0, 100, 26.0, -16.0, 0.1, 0.01),
         'u_controller': PIDController(15.0,  0.5, 0.0, 0.0, 100, 30.0, -30.0, 0.1, 0.01),
-        'v_controller': PIDController(-15.0, 0.5, 0.0, 0.0, 100, 30.0, -30.0, 0.1, 0.01),
+        # v: ganancias positivas y signo cambiado a la salida (roll_ref = -v), igual que antes
+        # para la parte P (-15); con Kp=-15, Ki=+0.5 la integral actuaba al revés y el anti-windup
+        # (que supone ganancias positivas) no la frenaba: deriva lenta en y en vuelos largos.
+        'v_controller': PIDController(15.0, 0.5, 0.0, 0.0, 100, 30.0, -30.0, 0.1, 0.01),
         # Attitude
         'pitch_controller': PIDController(6.0, 3.0, 0.0, 0.0, 100, 720.0, -720.0, 0.1, 0.01),
         'roll_controller':  PIDController(6.0, 3.0, 0.0, 0.0, 100, 720.0, -720.0, 0.1, 0.01),

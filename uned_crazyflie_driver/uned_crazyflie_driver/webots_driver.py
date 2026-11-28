@@ -827,10 +827,10 @@ class CrazyflieWebotsDriver:
         if self.v_controller.eval_threshold(vy_global, vy_ref) or self.driver_cfg['controller_protocol']:
             self.v_controller.error[0] = -(vx_ref - vx_global) * sin(yaw) + (vy_ref - vy_global) * cos(yaw)
             dtv = self.robot.getTime() - self.v_controller.past_time
-            roll_ref = self.v_controller.update(dtv)
+            roll_ref = -self.v_controller.update(dtv)   # ver webots_bootstrap: v con ganancias positivas
             self.v_controller.past_time = self.robot.getTime()
         else:
-            roll_ref = self.v_controller.last_value
+            roll_ref = -self.v_controller.last_value
 
         if self.driver_cfg['local_twist_enable']:
             msg = Twist()
